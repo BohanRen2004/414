@@ -27,6 +27,10 @@ const FLASH_MS = 1100;
 
 let helpOpen = false;
 let counterOpen = false;
+/** Screen too short for the roomy table (set by applyLayout). */
+let shortScreen = false;
+/** The table left between bar and hand is too short for the partner's play above your own (set by render). */
+let crampedStage = false;
 let notice = '';
 let noticeTimer: number | undefined;
 /** Version picked on the start screen; "同种子重开" and "新开一局" keep it. */
@@ -136,8 +140,12 @@ function applyLayout(): void {
   const rotated = phone && box.h > box.w;
   html.classList.toggle('phone', phone);
   html.classList.toggle('rotated', rotated);
-  // A short table (phones in landscape) puts the partner's play beside the partner instead of below.
-  html.classList.toggle('short', (rotated ? box.w : box.h) <= 480);
+  // A short screen (phones in landscape) always gets the compact table; render() adds it when the hand
+  // leaves the table too little height.
+  shortScreen = (rotated ? box.w : box.h) <= 480;
+  // A narrow table (a tall window or side panel) has no room for three plays side by side.
+  html.classList.toggle('narrow', (rotated ? box.h : box.w) < 600);
+  html.classList.toggle('short', shortScreen || crampedStage);
   html.style.setProperty('--app-x', `${box.x}px`);
   html.style.setProperty('--app-y', `${box.y}px`);
   html.style.setProperty('--app-w', `${rotated ? box.h : box.w}px`);
@@ -237,11 +245,16 @@ function renderZone(position: Position, snapshot: BrowserSessionSnapshot): strin
   </div>`;
 }
 
-function renderCounter(snapshot: BrowserSessionSnapshot): string {
+/** On the compact table the card counter takes over the bar instead of covering the table. */
+function counterInBar(snapshot: BrowserSessionSnapshot): boolean {
+  return counterOpen && snapshot.state.phase !== 'SETUP' && document.documentElement.classList.contains('short');
+}
+
+function renderCounter(snapshot: BrowserSessionSnapshot, inBar = false): string {
   if (!counterOpen) return '';
   const entries = snapshot.viewModel.cardCounter;
   if (entries.length === 0) return '';
-  return `<section class="counter" aria-label="记牌器：其他三家手里还剩的牌">
+  return `<section class="counter ${inBar ? 'is-in-bar' : ''}" aria-label="记牌器：其他三家手里还剩的牌">
     <div class="counter-title">记牌器<small>${snapshot.state.playerCount === 2 ? '对手或扣牌' : snapshot.state.playerCount === 3 ? '两家还剩' : '三家还剩'}</small></div>
     <ol>${entries.map((entry) => `<li class="${entry.unseen === 0 ? 'is-gone' : ''}"><b>${escapeHtml(entry.label)}</b><span>${entry.unseen}</span></li>`).join('')}</ol>
   </section>`;
@@ -251,6 +264,16 @@ function renderBar(snapshot: BrowserSessionSnapshot): string {
   const started = snapshot.state.phase !== 'SETUP';
   const seed = snapshot.state.rootSeed ?? session.seed;
   const option = deckOption(shownDeckCount(snapshot));
+  if (counterInBar(snapshot)) {
+    // The other tools come back when the counter is closed.
+    return `<header class="bar has-counter">
+      <div class="bar-title"><span class="logo">4<i>A</i>4</span></div>
+      ${renderCounter(snapshot, true)}
+      <nav class="bar-actions" aria-label="游戏工具">
+        <button class="chip is-on" data-action="counter" aria-pressed="true">记牌器</button>
+      </nav>
+    </header>`;
+  }
   return `<header class="bar">
     <div class="bar-title"><span class="logo">4<i>A</i>4</span><span class="bar-meta">${snapshot.state.playerCount} 人 · ${escapeHtml(option.label)} · 种子 ${escapeHtml(formatSeed(seed))}</span></div>
     <nav class="bar-actions" aria-label="游戏工具">
@@ -414,15 +437,46 @@ function renderHelp(): string {
 }
 
 function render(snapshot: BrowserSessionSnapshot): void {
+  paint(snapshot);
+  // Measure the table that is left; if the hand squeezes it, switch to the compact table and paint again.
+  const cramped = isCramped();
+  if (cramped !== crampedStage) {
+    crampedStage = cramped;
+    document.documentElement.classList.toggle('short', shortScreen || crampedStage);
+    paint(snapshot);
+  }
+}
+
+/**
+ * Whether the partner's play and your own would collide: the roomy table stacks the partner's seat, their play
+ * and your play in one column. The stage height does not depend on the compact styles, so this cannot flip-flop.
+ */
+function isCramped(): boolean {
+  const stage = root!.querySelector<HTMLElement>('.stage');
+  if (stage === null || !root!.querySelector('.seat')) return crampedStage;
+  const style = getComputedStyle(document.documentElement);
+  const appH = parseFloat(style.getPropertyValue('--app-h')) || window.innerHeight;
+  const appW = parseFloat(style.getPropertyValue('--app-w')) || window.innerWidth;
+  const unit = Math.min(appH, appW * 0.625);
+  const clamp = (low: number, value: number, high: number) => Math.min(high, Math.max(low, value));
+  const avatar = clamp(34, unit * 0.09, 58);
+  const zone = clamp(40, unit * 0.105, 74) + 30;
+  const counter = counterOpen ? 42 : 0;
+  const rows = document.documentElement.classList.contains('narrow') ? 3 : 2;
+  return stage.clientHeight < avatar + 16 + counter + zone * rows + 18;
+}
+
+function paint(snapshot: BrowserSessionSnapshot): void {
   const started = snapshot.state.phase !== 'SETUP';
+  const inBar = counterInBar(snapshot);
   const shake = flash !== null && performance.now() - flash.at < 450;
   root!.innerHTML = `<div class="game ${started ? 'is-playing' : 'is-idle'}">
     ${renderBar(snapshot)}
-    <main class="stage ${shake ? 'is-shaking' : ''} ${counterOpen && started ? 'has-counter' : ''}" aria-label="牌桌">
+    <main class="stage ${shake ? 'is-shaking' : ''} ${counterOpen && started && !inBar ? 'has-counter' : ''}" aria-label="牌桌">
       <div class="felt" aria-hidden="true"></div>
       ${started ? `${renderSeat('top', snapshot)}${renderSeat('left', snapshot)}${renderSeat('right', snapshot)}
         ${renderZone('top', snapshot)}${renderZone('left', snapshot)}${renderZone('right', snapshot)}${renderZone('bottom', snapshot)}` : ''}
-      ${renderCounter(snapshot)}
+      ${inBar ? '' : renderCounter(snapshot)}
       ${renderFlash()}
     </main>
     <section class="dock" aria-label="你的手牌和操作">
