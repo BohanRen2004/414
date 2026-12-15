@@ -36,6 +36,8 @@ export interface OnlineOptions {
   /** Poll interval while the realtime listener is down, and the safety-net interval while it works. */
   readonly pollMs?: number;
   readonly watchedPollMs?: number;
+  /** Poll interval on the result screen, where only the host's way back to the lobby can come. */
+  readonly idlePollMs?: number;
 }
 
 export interface OnlineSnapshot extends BrowserSessionSnapshot {
@@ -78,6 +80,8 @@ export class OnlineSession {
   private readonly animationDelayMs: number;
   private readonly pollMs: number;
   private readonly watchedPollMs: number;
+  private readonly idlePollMs: number;
+  private paused = false;
   private lastEvents: readonly GameEvent[] = [];
 
   public constructor(
@@ -89,6 +93,7 @@ export class OnlineSession {
     this.animationDelayMs = options.animationDelayMs ?? 320;
     this.pollMs = options.pollMs ?? 2500;
     this.watchedPollMs = options.watchedPollMs ?? 10_000;
+    this.idlePollMs = options.idlePollMs ?? this.pollMs;
     this.room = initial.room;
     this.ui = { humanPlayerId: initial.room.mySeat ?? 0, selectedCardIds: [], hintIndex: 0 };
     this.lastProgress = timers.now();
@@ -179,6 +184,22 @@ export class OnlineSession {
     const left = await this.request({ type: 'leave', roomId: this.room.roomId });
     this.close();
     return left;
+  }
+
+  /** Stop polling for now (the page is in the background); the realtime listener, if any, stays. */
+  public pause(): void {
+    this.paused = true;
+    if (this.pollTimer !== null) this.timers.clearTimeout(this.pollTimer);
+    this.pollTimer = null;
+  }
+
+  /** Back in the foreground: catch up at once, then poll as before. */
+  public resume(): void {
+    if (!this.paused || this.closed) return;
+    this.paused = false;
+    void this.sync().finally(() => {
+      if (this.pollTimer === null) this.schedulePoll();
+    });
   }
 
   /** Stop listening and polling; the session is done. */
@@ -385,11 +406,14 @@ export class OnlineSession {
   }
 
   private schedulePoll(): void {
-    if (this.closed) return;
-    const interval = this.watchHealthy ? this.watchedPollMs : this.pollMs;
+    if (this.closed || this.paused) return;
+    const onResult = this.room.status === 'playing' && this.state.phase === 'ROUND_RESULT';
+    const interval = this.watchHealthy ? this.watchedPollMs : onResult ? this.idlePollMs : this.pollMs;
     this.pollTimer = this.timers.setTimeout(() => {
       this.pollTimer = null;
-      void this.sync().finally(() => this.schedulePoll());
+      void this.sync().finally(() => {
+        if (this.pollTimer === null) this.schedulePoll();
+      });
     }, interval);
   }
 

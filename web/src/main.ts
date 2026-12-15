@@ -799,7 +799,8 @@ function enterRoom(transport: RoomTransport, response: Extract<RoomResponse, { o
     setTimeout: (handler, ms) => window.setTimeout(handler, ms),
     clearTimeout: (handle) => window.clearTimeout(handle as number),
     now: () => Date.now(),
-  }, response, { animationDelayMs: MOVE_DELAY_MS, pollMs: 1500 });
+  }, response, { animationDelayMs: MOVE_DELAY_MS, pollMs: 1500, idlePollMs: 3000 });
+  if (document.hidden) online.pause();
   writeStorage(ROOM_KEY, response.room.roomId);
   showRoomInAddress(response.room.code);
   unsubscribeOnline = online.subscribe(onSnapshot);
@@ -817,6 +818,12 @@ function leaveOnline(message: string): void {
   render(current());
   if (message) setNotice(message);
 }
+
+// Every poll is a paid cloud call: none while the page is in the background, and a catch-up on return.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) online?.pause();
+  else online?.resume();
+});
 
 /** Back into the room this browser was in (a reload), or into the room a shared link names. */
 async function resumeOnline(): Promise<void> {
