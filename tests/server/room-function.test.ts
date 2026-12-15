@@ -109,7 +109,8 @@ async function call(openid: string, event: unknown): Promise<Record<string, any>
 }
 
 describe('room cloud function', () => {
-  beforeEach(() => fake.collections.clear());
+  // A warm function instance creates its collections once, so later tests only empty them.
+  beforeEach(() => { for (const docs of fake.collections.values()) docs.clear(); });
 
   it('creates the collections and runs a room from the lobby into a game', async () => {
     const created = await call('host', { type: 'create', nickname: '房主', deckCount: 1 });
@@ -135,5 +136,29 @@ describe('room cloud function', () => {
 
     expect(await call('eve', { type: 'sync', roomId })).toEqual({ ok: false, code: 'NOT_IN_ROOM' });
     expect(await call('eve', { bogus: true })).toEqual({ ok: false, code: 'BAD_REQUEST' });
+  });
+
+  it('lets a web page play by its secret token, without an inbox, next to a mini game player', async () => {
+    const token = 'a'.repeat(32);
+    const created = await call('host', { type: 'create', nickname: '房主', deckCount: 1, playerCount: 2 });
+    const { roomId, code } = created.room;
+    // No WeChat login and no token: nobody to act for.
+    expect(await call('', { type: 'join', code, nickname: '网页' })).toEqual({ ok: false, code: 'BAD_REQUEST' });
+    expect(await call('', { type: 'join', code, nickname: '网页', webToken: 'short' })).toEqual({ ok: false, code: 'BAD_REQUEST' });
+    const joined = await call('', { type: 'join', code, nickname: '网页', webToken: token });
+    expect(joined.room.mySeat).toBe(1);
+    // The same token is the same player; another token is someone else.
+    expect((await call('', { type: 'sync', roomId, webToken: token })).room.mySeat).toBe(1);
+    expect(await call('', { type: 'sync', roomId, webToken: 'b'.repeat(32) })).toEqual({ ok: false, code: 'NOT_IN_ROOM' });
+    // A mini game caller cannot borrow a web seat by sending its token: the openid wins.
+    expect(await call('eve', { type: 'sync', roomId, webToken: token })).toEqual({ ok: false, code: 'NOT_IN_ROOM' });
+
+    await call('', { type: 'start', roomId, webToken: token });
+    const stored = fake.collections.get('rooms')!.get(roomId)!;
+    const webSeat = (stored.seats as Record<string, unknown>[])[1]!;
+    // Stored under a hash, never the token itself; and only the mini game player gets inbox pokes.
+    expect(String(webSeat.openid)).toMatch(/^web:[0-9a-f]{40}$/);
+    expect(JSON.stringify(stored)).not.toContain(token);
+    expect([...fake.collections.get('inbox')!.keys()]).toEqual(['host']);
   });
 });

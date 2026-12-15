@@ -28,6 +28,10 @@ jobs:
       - run: npm ci
       - run: npm run verify
       - run: npm run build:web
+        env:
+          # Optional: the WeChat cloud environment for online rooms (repository Settings → Variables).
+          VITE_WX_APPID: ${{ vars.WX_APPID }}
+          VITE_WX_ENV: ${{ vars.WX_ENV }}
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist/web

@@ -1,11 +1,13 @@
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import * as cloud from 'wx-server-sdk';
 import { RoomRecord } from '../room/engine';
 import { RoomStore, handleRoomRequest } from '../room/handler';
+import { callerId, isWebPlayer } from '../room/identity';
 
 /**
- * The `room` cloud function: every room request goes through here. The caller's identity comes from the
- * WeChat context, never from the request. Rooms (seed and action log included) live in the `rooms`
+ * The `room` cloud function: every room request goes through here. A mini game caller's identity comes from
+ * the WeChat context, never from the request; a web caller (no WeChat login) is known by the hash of a secret
+ * token only its browser holds (identity.ts). Rooms (seed and action log included) live in the `rooms`
  * collection, which clients must not be able to read; each player's `inbox` doc only says "sync now".
  */
 
@@ -61,7 +63,7 @@ const store: RoomStore = {
   },
   async notify(openids, roomId) {
     const stamp = Date.now();
-    await Promise.all(openids.map((openid) => db.collection(INBOX).doc(openid)
+    await Promise.all(openids.filter((openid) => !isWebPlayer(openid)).map((openid) => db.collection(INBOX).doc(openid)
       .set({ data: { _openid: openid, roomId, stamp } })
       .catch(() => undefined)));
   },
@@ -70,8 +72,10 @@ const store: RoomStore = {
 export async function main(event: unknown): Promise<unknown> {
   await ensureCollections();
   const { OPENID } = cloud.getWXContext();
+  const openid = callerId(OPENID, event, (text) => createHash('sha256').update(text).digest('hex'));
+  if (openid === null) return { ok: false, code: 'BAD_REQUEST' };
   return handleRoomRequest(store, {
-    openid: OPENID,
+    openid,
     now: () => Date.now(),
     randomUint32: () => randomBytes(4).readUInt32LE(0),
   }, event);

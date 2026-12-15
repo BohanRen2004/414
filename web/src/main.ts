@@ -1,6 +1,7 @@
-import { Card, Rank } from '../../client/assets/scripts/core/cards/card';
+import { Card, PlayerId, Rank } from '../../client/assets/scripts/core/cards/card';
 import { createDoubleDeck, DEFAULT_DECK_COUNT, DeckCount, PlayerCount } from '../../client/assets/scripts/core/cards/deck';
 import { recognize } from '../../client/assets/scripts/core/patterns/recognize';
+import { NICKNAME_MAX_LENGTH, ROOM_CODE_LENGTH, RoomResponse, RoomView } from '../../client/assets/scripts/online/protocol';
 import { DECK_OPTIONS, PLAYER_OPTIONS, deckOption, playerOption } from '../../client/assets/scripts/ui/deck-options';
 import { dragSelection } from '../../client/assets/scripts/ui/hand-selection';
 import {
@@ -8,6 +9,8 @@ import {
 } from '../../client/assets/scripts/ui/labels';
 import { SeatActionViewModel } from '../../client/assets/scripts/ui/table-view-model';
 import { BrowserGameSession, BrowserSessionSnapshot } from './browser-session';
+import { onlineAvailable, webTransport } from './cloud-transport';
+import { OnlineSession, OnlineSnapshot, RoomTransport } from './online-session';
 import { isMuted, playSound, setMuted, unlockAudio } from './sound';
 import './style.css';
 
@@ -42,7 +45,48 @@ let session = newSession(readSeedFromUrl() ?? 414, chosenDeckCount, chosenPlayer
 const landed = new Map<Position, { key: number; at: number }>();
 let flash: { text: string; at: number } | null = null;
 let flashTimer: number | undefined;
+/** The online room this page is in, if any; while set, it drives the table instead of `session`. */
+let online: OnlineSession | null = null;
+let unsubscribeOnline: () => void = () => {};
+let joining = false;
+const ROOM_KEY = '4a4.roomId';
+const NAME_KEY = '4a4.nickname';
 let unsubscribe = session.subscribe(onSnapshot);
+
+/** The table on screen: the online room's, or the local game against the AI. */
+function table(): BrowserGameSession | OnlineSession {
+  return online ?? session;
+}
+
+function current(): BrowserSessionSnapshot {
+  return table().snapshot();
+}
+
+function onlineOf(snapshot: BrowserSessionSnapshot): OnlineSnapshot | null {
+  return 'room' in snapshot ? snapshot as OnlineSnapshot : null;
+}
+
+/** The seat at the bottom of the screen: 0 against the AI, the player's own seat online. */
+function viewerOf(snapshot: BrowserSessionSnapshot): PlayerId {
+  return snapshot.viewModel.seats.bottom.playerId;
+}
+
+function readStorage(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key: string, value: string | null): void {
+  try {
+    if (value === null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, value);
+  } catch {
+    // Private windows may refuse storage; the page works without it.
+  }
+}
 
 function escapeHtml(value: string | number): string {
   return String(value).replace(/[&<>"']/g, (character) => ({
@@ -52,6 +96,11 @@ function escapeHtml(value: string | number): string {
     '"': '&quot;',
     "'": '&#39;',
   })[character]!);
+}
+
+function readRoomCodeFromUrl(): string | null {
+  const value = new URLSearchParams(window.location.search).get('room')?.trim() ?? '';
+  return new RegExp(`^\\d{${ROOM_CODE_LENGTH}}$`).test(value) ? value : null;
 }
 
 function readSeedFromUrl(): number | null {
@@ -156,7 +205,7 @@ function applyLayout(): void {
 applyLayout();
 function relayout(): void {
   applyLayout();
-  render(session.snapshot());
+  render(current());
 }
 window.addEventListener('resize', relayout);
 watchScreenBox(relayout);
@@ -176,16 +225,31 @@ function renderCard(card: Card, options: { size?: 'hand' | 'mini'; copy?: boolea
     <span class="card-corner">${corner}</span><span class="card-pip">${joker ? '★' : glyph}</span>${copy}</span>`;
 }
 
-/** The letter in each seat's avatar, by table size. */
-function seatLetter(playerId: number, playerCount: number): string {
-  if (playerId === 0) return '你';
-  if (playerCount === 2) return '对';
-  if (playerCount === 3) return playerId === 1 ? '左' : '右';
-  return ['你', '左', '搭', '右'][playerId]!;
+/** Where a seat sits from the viewer, counted clockwise: 0 is the viewer, 2 the partner across a four-seat table. */
+function relativeSeat(snapshot: BrowserSessionSnapshot, playerId: number): number {
+  const count = snapshot.state.playerCount;
+  return (playerId - viewerOf(snapshot) + count) % count;
 }
 
+/** The letter in each seat's avatar: a friend's initial online, otherwise where the seat sits. */
+function seatLetter(snapshot: BrowserSessionSnapshot, playerId: number): string {
+  const relative = relativeSeat(snapshot, playerId);
+  const occupant = onlineOf(snapshot)?.room.seats[playerId];
+  if (relative !== 0 && occupant?.kind === 'human') return [...occupant.name][0] ?? '友';
+  const playerCount = snapshot.state.playerCount;
+  if (relative === 0) return '你';
+  if (playerCount === 2) return '对';
+  if (playerCount === 3) return relative === 1 ? '左' : '右';
+  return ['你', '左', '搭', '右'][relative]!;
+}
+
+/** "你", a friend's nickname online, or the seat by where it sits (an AI online). */
 function seatName(snapshot: BrowserSessionSnapshot, playerId: number): string {
-  return playerName(playerId, snapshot.state.playerCount);
+  const relative = relativeSeat(snapshot, playerId);
+  const room = onlineOf(snapshot)?.room;
+  if (room === undefined || relative === 0) return playerName(relative, snapshot.state.playerCount);
+  const occupant = room.seats[playerId];
+  return occupant?.kind === 'human' ? occupant.name : `${playerName(relative, snapshot.state.playerCount)}AI`;
 }
 
 function renderSeat(position: Position, snapshot: BrowserSessionSnapshot): string {
@@ -199,7 +263,7 @@ function renderSeat(position: Position, snapshot: BrowserSessionSnapshot): strin
   ].join('');
   return `<section class="seat seat-${position} team-${seat.teamId} ${active ? 'is-active' : ''} ${out ? 'is-out' : ''}"
       aria-label="${escapeHtml(seatName(snapshot, seat.playerId))}，剩 ${seat.remaining} 张">
-    <div class="avatar">${seatLetter(seat.playerId, snapshot.state.playerCount)}${active ? '<span class="thinking" aria-hidden="true"><i></i><i></i><i></i></span>' : ''}</div>
+    <div class="avatar">${escapeHtml(seatLetter(snapshot, seat.playerId))}${active ? '<span class="thinking" aria-hidden="true"><i></i><i></i><i></i></span>' : ''}</div>
     <div class="seat-info">
       <strong>${escapeHtml(seatName(snapshot, seat.playerId))}</strong>
       <span class="seat-count"><span class="card-back" aria-hidden="true"></span>${seat.remaining}</span>
@@ -261,6 +325,8 @@ function renderCounter(snapshot: BrowserSessionSnapshot, inBar = false): string 
 }
 
 function renderBar(snapshot: BrowserSessionSnapshot): string {
+  const room = onlineOf(snapshot);
+  if (room !== null && !counterInBar(snapshot)) return renderOnlineBar(room);
   const started = snapshot.state.phase !== 'SETUP';
   const seed = snapshot.state.rootSeed ?? session.seed;
   const option = deckOption(shownDeckCount(snapshot));
@@ -291,9 +357,14 @@ function renderDock(snapshot: BrowserSessionSnapshot): string {
   const prompt = viewModel.gouCha;
   const busy = snapshot.isBusy;
   const error = errorMessage(viewModel.controls.errorKey ?? snapshot.errorCode);
-  const status = phaseMessage(state, viewModel, busy);
+  const viewer = viewerOf(snapshot);
+  const room = onlineOf(snapshot);
+  const status = phaseMessage(state, viewModel, busy, (playerId) => seatName(snapshot, playerId), viewer);
+  const auto = room?.auto === true && state.phase !== 'ROUND_RESULT';
   let buttons = '';
-  if (prompt !== null) {
+  if (auto) {
+    buttons = '<button class="btn btn-hint" data-action="auto-off">取消托管</button>';
+  } else if (prompt !== null) {
     const eligible = new Set(prompt.eligibleCardIds);
     const valid = picked.length === prompt.requiredCount && picked.every((id) => eligible.has(id));
     const verb = prompt.addition === 'CHA' ? '岔' : '勾';
@@ -304,13 +375,14 @@ function renderDock(snapshot: BrowserSessionSnapshot): string {
       <button class="btn btn-hint" data-action="hint" title="快捷键 H" ${busy ? 'disabled' : ''}>提示</button>
       <button class="btn btn-play" data-action="play" title="快捷键 回车" ${!viewModel.controls.playEnabled || busy ? 'disabled' : ''}>出牌</button>`;
   }
-  const caption = prompt !== null
+  const caption = auto ? '托管中：AI 正在替你出牌' : prompt !== null
     ? `${prompt.addition === 'CHA' ? '岔' : '勾'} ${rankLabel(prompt.rank)}：${prompt.addition === 'CHA' ? '选两张同点数的牌' : '选一张同点数的牌'}`
     : picked.length > 0 ? `已选 ${picked.length} 张` : '';
   return `<div class="dock-bar">
-    <div class="dock-status ${state.currentPlayer === 0 && !busy ? 'is-yours' : ''}" role="status" aria-live="polite">${escapeHtml(status)}</div>
+    <div class="dock-status ${state.currentPlayer === viewer && !busy ? 'is-yours' : ''}" role="status" aria-live="polite">${escapeHtml(status)}</div>
     <div class="dock-buttons">${buttons}</div>
     <div class="dock-side">
+      ${room !== null ? renderClock(room.secondsLeft) : ''}
       ${caption ? `<span class="dock-caption">${escapeHtml(caption)}</span>` : ''}
       ${picked.length > 0 && !busy ? '<button class="link" data-action="clear">清除</button>' : ''}
       ${error ? `<span class="dock-error">${escapeHtml(error)}</span>` : ''}
@@ -391,6 +463,7 @@ function renderStart(snapshot: BrowserSessionSnapshot): string {
       <button class="btn btn-play btn-wide" type="submit">开始游戏</button>
       <button class="link" type="button" data-action="help">先看规则</button>
     </form>
+    ${renderOnlineEntry()}
   </section></div>`;
 }
 
@@ -398,7 +471,9 @@ function renderResult(snapshot: BrowserSessionSnapshot): string {
   const result = snapshot.viewModel.result;
   if (result === null) return '';
   const teams = snapshot.state.playerCount === 4;
-  const won = result.winningTeam === 0;
+  const viewer = viewerOf(snapshot);
+  const room = onlineOf(snapshot);
+  const won = teams ? result.winningTeam === viewer % 2 : result.places[0] === viewer;
   const winner = result.places[0]!;
   const order = result.places.map((playerId, index) => `<li class="${(teams ? playerId % 2 === result.winningTeam : index === 0) ? 'is-winner' : ''}">
       <span class="place">第 ${index + 1} 名</span><span>${escapeHtml(seatName(snapshot, playerId))}</span></li>`).join('');
@@ -409,10 +484,14 @@ function renderResult(snapshot: BrowserSessionSnapshot): string {
     <h2 id="result-title">${escapeHtml(title)}</h2>
     <p class="result-sub">${escapeHtml(sub)} · 种子 ${escapeHtml(formatSeed(result.seed))}</p>
     <ol class="result-order">${order}</ol>
-    <div class="result-actions">
+    ${room === null ? `<div class="result-actions">
       <button class="btn btn-hint" data-action="replay">同种子重开</button>
       <button class="btn btn-play" data-action="new-game">再来一局</button>
+    </div>` : `<div class="result-actions">
+      <button class="btn btn-pass" data-action="leave-room" ${snapshot.isBusy ? 'disabled' : ''}>离开房间</button>
+      ${room.room.isHost ? `<button class="btn btn-play" data-action="room-lobby" ${snapshot.isBusy ? 'disabled' : ''}>回到房间</button>` : ''}
     </div>
+    ${room.room.isHost ? '' : '<p class="result-note">等房主回到房间开下一局</p>'}`}
   </section></div>`;
 }
 
@@ -483,7 +562,7 @@ function paint(snapshot: BrowserSessionSnapshot): void {
       ${started ? renderDock(snapshot) : ''}
       ${renderHand(snapshot)}
     </section>
-    ${renderStart(snapshot)}${renderResult(snapshot)}${renderHelp()}
+    ${online === null ? renderStart(snapshot) : renderLobby(snapshot)}${renderResult(snapshot)}${renderHelp()}
     <div class="toast ${notice ? 'is-visible' : ''}" role="status" aria-live="polite">${escapeHtml(notice)}</div>
   </div>`;
 }
@@ -493,6 +572,14 @@ function paint(snapshot: BrowserSessionSnapshot): void {
 const BOMB_KINDS = new Set(['N_OF_KIND_BOMB', 'JOKER_BOMB', 'FOUR_A_FOUR']);
 
 function onSnapshot(snapshot: BrowserSessionSnapshot): void {
+  // While in a room, the idle local game has nothing to show.
+  const room = onlineOf(snapshot);
+  if (online !== null && room === null) return;
+  if (room !== null && room.room.status === 'closed') {
+    leaveOnline('你已不在这个房间里。');
+    return;
+  }
+  const viewer = viewerOf(snapshot);
   for (const event of snapshot.events) {
     if (event.kind === 'CARDS_PLAYED') {
       const cards = event.cardIds.flatMap((id) => {
@@ -504,7 +591,7 @@ function onSnapshot(snapshot: BrowserSessionSnapshot): void {
         const label = pattern.kind === 'JOKER_BOMB' ? '王炸' : pattern.kind === 'FOUR_A_FOUR' ? '4A4' : cards.length === 3 ? '轰' : '炸弹';
         flash = { text: label, at: performance.now() };
         window.clearTimeout(flashTimer);
-        flashTimer = window.setTimeout(() => render(session.snapshot()), FLASH_MS + 20);
+        flashTimer = window.setTimeout(() => render(current()), FLASH_MS + 20);
         playSound('bomb');
       } else {
         playSound('play');
@@ -513,10 +600,12 @@ function onSnapshot(snapshot: BrowserSessionSnapshot): void {
       playSound('pass');
     } else if (event.kind === 'GOUCHA_ADDED') {
       playSound('cha');
-    } else if (event.kind === 'TURN_CHANGED' && event.playerId === 0) {
+    } else if (event.kind === 'TURN_CHANGED' && event.playerId === viewer) {
       playSound('turn');
     } else if (event.kind === 'ROUND_FINISHED') {
-      playSound(snapshot.state.result?.winningTeam === 0 ? 'win' : 'lose');
+      const result = snapshot.state.result;
+      const won = snapshot.state.playerCount === 4 ? result?.winningTeam === viewer % 2 : result?.finishOrder[0] === viewer;
+      playSound(won ? 'win' : 'lose');
     }
   }
   render(snapshot);
@@ -524,11 +613,11 @@ function onSnapshot(snapshot: BrowserSessionSnapshot): void {
 
 function setNotice(message: string): void {
   notice = message;
-  render(session.snapshot());
+  render(current());
   if (noticeTimer !== undefined) window.clearTimeout(noticeTimer);
   noticeTimer = window.setTimeout(() => {
     notice = '';
-    render(session.snapshot());
+    render(current());
   }, 2400);
 }
 
@@ -563,6 +652,289 @@ function parseInputSeed(input: HTMLInputElement | null): number | null {
   const seed = Number(value);
   return Number.isSafeInteger(seed) && seed <= 0xffff_ffff ? seed : null;
 }
+
+// --- Online rooms ----------------------------------------------------------------------------------------
+
+function inviteLink(code: string): string {
+  try {
+    const url = new URL(window.location.href);
+    url.search = '';
+    url.hash = '';
+    url.searchParams.set('room', code);
+    return url.toString();
+  } catch {
+    return `?room=${code}`;
+  }
+}
+
+function renderOnlineBar(snapshot: OnlineSnapshot): string {
+  const { room } = snapshot;
+  const started = snapshot.state.phase !== 'SETUP';
+  const playing = room.status === 'playing' && started && snapshot.state.phase !== 'ROUND_RESULT';
+  const option = deckOption(room.playerCount === 4 ? room.deckCount : 1);
+  return `<header class="bar">
+    <div class="bar-title"><span class="logo">4<i>A</i>4</span><span class="bar-meta">房间 ${escapeHtml(room.code)} · ${room.playerCount} 人 · ${escapeHtml(option.label)}</span></div>
+    <nav class="bar-actions" aria-label="游戏工具">
+      <button class="chip ${counterOpen ? 'is-on' : ''}" data-action="counter" ${started ? '' : 'disabled'} aria-pressed="${counterOpen}">记牌器</button>
+      <button class="chip" data-action="sound" aria-pressed="${!isMuted()}">${isMuted() ? '音效 关' : '音效 开'}</button>
+      <button class="chip" data-action="help">规则</button>
+      ${playing ? `<button class="chip ${snapshot.auto ? 'is-on' : ''}" data-action="${snapshot.auto ? 'auto-off' : 'auto-on'}" aria-pressed="${snapshot.auto}" ${snapshot.isBusy ? 'disabled' : ''}>托管</button>` : ''}
+      <button class="chip" data-action="leave-room" ${snapshot.isBusy ? 'disabled' : ''}>离开</button>
+    </nav>
+  </header>`;
+}
+
+/** The start screen's way into a room with friends; hidden when no cloud environment is set up. */
+function renderOnlineEntry(): string {
+  if (!onlineAvailable()) return '';
+  const code = readRoomCodeFromUrl() ?? '';
+  return `<section class="online-entry" aria-labelledby="online-title">
+    <h2 id="online-title">和朋友联机</h2>
+    <label class="field"><span>昵称</span><input id="nickname-input" maxlength="${NICKNAME_MAX_LENGTH}" autocomplete="nickname" placeholder="朋友看到的名字" value="${escapeHtml(readStorage(NAME_KEY) ?? '')}" /></label>
+    <div class="online-actions">
+      <button class="btn btn-hint" type="button" data-action="create-room" ${joining ? 'disabled' : ''}>创建房间</button>
+      <span class="join-row">
+        <input id="room-code" inputmode="numeric" maxlength="${ROOM_CODE_LENGTH}" placeholder="${ROOM_CODE_LENGTH} 位房间号" aria-label="房间号" value="${escapeHtml(code)}" />
+        <button class="btn btn-pass" type="button" data-action="join-room" ${joining ? 'disabled' : ''}>加入</button>
+      </span>
+    </div>
+    <p class="online-tip">创建时用上面选的人数和牌；把邀请链接发给朋友，空位开局时由 AI 补上。</p>
+  </section>`;
+}
+
+/** Seat labels in the room: 1 and 3 are a team, 2 and 4 the other, on a four-seat table. */
+function renderLobby(snapshot: BrowserSessionSnapshot): string {
+  const info = onlineOf(snapshot);
+  if (info === null || info.room.status !== 'lobby') return '';
+  const room: RoomView = info.room;
+  const busy = snapshot.isBusy;
+  const size = room.playerCount;
+  const teams = size === 4;
+  const humans = room.seats.filter((seat) => seat.kind === 'human').length;
+  const option = deckOption(teams ? room.deckCount : 1);
+  const seats = room.seats.slice(0, size).map((seat, index) => {
+    const empty = seat.kind === 'empty';
+    const label = seat.isMe ? `你（${seat.name}）` : empty ? '空位' : seat.name;
+    const detail = [seat.isHost ? '房主' : '', empty ? '开局时 AI 补位' : ''].filter(Boolean).join(' · ');
+    return `<li class="lobby-seat team-${teams ? index % 2 : index} ${seat.isMe ? 'is-me' : ''} ${empty ? 'is-empty' : ''}">
+      <span class="lobby-seat-no">${index + 1} 号</span>
+      <span class="lobby-seat-name"><b>${escapeHtml(label)}</b>${detail ? `<small>${escapeHtml(detail)}</small>` : ''}</span>
+      ${empty ? `<button class="chip" data-action="seat" data-seat="${index}" ${busy ? 'disabled' : ''}>坐这里</button>` : ''}
+    </li>`;
+  }).join('');
+  const sizeChoice = PLAYER_OPTIONS.map((choice) => `<button class="chip ${choice.playerCount === size ? 'is-on' : ''}" data-action="room-players" data-value="${choice.playerCount}"
+      aria-pressed="${choice.playerCount === size}" ${busy || !room.isHost ? 'disabled' : ''}>${escapeHtml(choice.label)}</button>`).join('');
+  const deckChoice = teams ? DECK_OPTIONS.map((choice) => `<button class="chip ${choice.deckCount === room.deckCount ? 'is-on' : ''}" data-action="room-deck" data-value="${choice.deckCount}"
+      aria-pressed="${choice.deckCount === room.deckCount}" ${busy || !room.isHost ? 'disabled' : ''}>${escapeHtml(choice.label)}</button>`).join('') : '';
+  const note = teams
+    ? (room.isHost ? '同队的人坐对面：1 号和 3 号一队，2 号和 4 号一队。' : '等房主开始。同队的人坐对面。')
+    : (room.isHost ? '各打各的，一副牌，谁先出完谁赢。' : '等房主开始。各打各的，谁先出完谁赢。');
+  const link = inviteLink(room.code);
+  return `<div class="modal"><section class="panel lobby-panel" role="dialog" aria-modal="true" aria-labelledby="lobby-title">
+    <h2 id="lobby-title">房间 <span class="room-code">${escapeHtml(room.code)}</span></h2>
+    <p class="result-sub">${size} 人 · ${escapeHtml(teams ? `${option.label} · ${option.summary}` : playerOption(size).summary)} · 已到 ${humans} 位</p>
+    <div class="invite-row">
+      <input id="invite-link" readonly value="${escapeHtml(link)}" aria-label="邀请链接" />
+      <button class="btn btn-hint" data-action="copy-invite">复制邀请</button>
+    </div>
+    <ol class="lobby-seats">${seats}</ol>
+    <div class="lobby-options" aria-label="房间设置">${sizeChoice}${deckChoice ? `<span class="lobby-gap"></span>${deckChoice}` : ''}</div>
+    <p class="result-note">${escapeHtml(note)}</p>
+    ${snapshot.errorCode ? `<p class="form-error" role="alert">${escapeHtml(errorMessage(snapshot.errorCode))}</p>` : ''}
+    <div class="result-actions">
+      <button class="btn btn-pass" data-action="leave-room" ${busy ? 'disabled' : ''}>离开</button>
+      ${room.isHost ? `<button class="btn btn-play" data-action="start-online" ${busy ? 'disabled' : ''}>${humans < size ? '开始（AI 补位）' : '开始'}</button>` : ''}
+    </div>
+  </section></div>`;
+}
+
+function nicknameFromForm(): string | null {
+  const input = root!.querySelector<HTMLInputElement>('#nickname-input');
+  const name = [...(input?.value ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim()].slice(0, NICKNAME_MAX_LENGTH).join('');
+  if (name === '') {
+    setNotice('先写一个昵称，朋友才知道你是谁。');
+    root!.querySelector<HTMLInputElement>('#nickname-input')?.focus();
+    return null;
+  }
+  writeStorage(NAME_KEY, name);
+  return name;
+}
+
+function showRoomInAddress(code: string | null): void {
+  try {
+    const url = new URL(window.location.href);
+    for (const key of ['seed', 'decks', 'players', 'room']) url.searchParams.delete(key);
+    if (code !== null) url.searchParams.set('room', code);
+    window.history.replaceState({}, '', url);
+  } catch {
+    // Embedded pages may refuse this; the room works the same.
+  }
+}
+
+async function openRoom(open: (transport: RoomTransport, nickname: string) => Promise<RoomResponse>, nickname: string): Promise<void> {
+  if (joining || online !== null) return;
+  joining = true;
+  render(current());
+  try {
+    const transport = await webTransport();
+    const response = await open(transport, nickname);
+    if (!response.ok) {
+      setNotice(errorMessage(response.code));
+      return;
+    }
+    enterRoom(transport, response);
+  } catch {
+    setNotice('连不上联机服务器，请稍后再试。');
+  } finally {
+    joining = false;
+    render(current());
+  }
+}
+
+function enterRoom(transport: RoomTransport, response: Extract<RoomResponse, { ok: true }>): void {
+  helpOpen = false;
+  landed.clear();
+  flash = null;
+  online = new OnlineSession(transport, {
+    setTimeout: (handler, ms) => window.setTimeout(handler, ms),
+    clearTimeout: (handle) => window.clearTimeout(handle as number),
+    now: () => Date.now(),
+  }, response, { animationDelayMs: MOVE_DELAY_MS, pollMs: 1500 });
+  writeStorage(ROOM_KEY, response.room.roomId);
+  showRoomInAddress(response.room.code);
+  unsubscribeOnline = online.subscribe(onSnapshot);
+}
+
+function leaveOnline(message: string): void {
+  unsubscribeOnline();
+  unsubscribeOnline = () => {};
+  online?.close();
+  online = null;
+  landed.clear();
+  flash = null;
+  writeStorage(ROOM_KEY, null);
+  showRoomInAddress(null);
+  render(current());
+  if (message) setNotice(message);
+}
+
+/** Back into the room this browser was in (a reload), or into the room a shared link names. */
+async function resumeOnline(): Promise<void> {
+  if (!onlineAvailable()) return;
+  const code = readRoomCodeFromUrl();
+  const roomId = readStorage(ROOM_KEY);
+  if (roomId !== null) {
+    try {
+      const transport = await webTransport();
+      const response = await transport.call({ type: 'sync', roomId, cursor: null });
+      if (response.ok && response.room.mySeat !== null && response.room.status !== 'closed' && (code === null || response.room.code === code)) {
+        if (online === null) enterRoom(transport, response);
+        return;
+      }
+      writeStorage(ROOM_KEY, null);
+    } catch {
+      // Offline: stay on the start screen.
+      return;
+    }
+  }
+  if (code === null) return;
+  const nickname = readStorage(NAME_KEY);
+  if (nickname === null || nickname.trim() === '') {
+    setNotice(`写个昵称，再点「加入」进入房间 ${code}`);
+    return;
+  }
+  await openRoom((transport, name) => transport.call({ type: 'join', code, nickname: name }), nickname);
+}
+
+async function copyInvite(): Promise<void> {
+  const input = root!.querySelector<HTMLInputElement>('#invite-link');
+  if (input === null) return;
+  try {
+    await navigator.clipboard.writeText(input.value);
+    setNotice('邀请链接已复制，发给朋友吧。');
+  } catch {
+    input.select();
+    setNotice('请长按或手动复制这个链接。');
+  }
+}
+
+/** Buttons that only exist online, or on the start screen's online entry. True when the action was one of them. */
+async function onlineAction(action: string, button: HTMLElement): Promise<boolean> {
+  switch (action) {
+    case 'create-room': {
+      const nickname = nicknameFromForm();
+      if (nickname === null) return true;
+      const deckCount = chosenPlayerCount === 4 ? chosenDeckCount : 1;
+      const playerCount = chosenPlayerCount;
+      await openRoom((transport, name) => transport.call({ type: 'create', nickname: name, deckCount, playerCount }), nickname);
+      return true;
+    }
+    case 'join-room': {
+      const code = root!.querySelector<HTMLInputElement>('#room-code')?.value.trim() ?? '';
+      if (!new RegExp(`^\\d{${ROOM_CODE_LENGTH}}$`).test(code)) {
+        setNotice(`房间号是 ${ROOM_CODE_LENGTH} 位数字。`);
+        return true;
+      }
+      const nickname = nicknameFromForm();
+      if (nickname === null) return true;
+      await openRoom((transport, name) => transport.call({ type: 'join', code, nickname: name }), nickname);
+      return true;
+    }
+  }
+  const room = online;
+  if (room === null) return false;
+  switch (action) {
+    case 'seat': {
+      const seat = Number(button.dataset.seat);
+      if (seat === 0 || seat === 1 || seat === 2 || seat === 3) await room.moveSeat(seat);
+      return true;
+    }
+    case 'room-players': {
+      const value = button.dataset.value;
+      if (value === '2' || value === '3' || value === '4') await room.setPlayerCount(Number(value) as PlayerCount);
+      return true;
+    }
+    case 'room-deck': {
+      const value = button.dataset.value;
+      if (value === '1' || value === '2') await room.setDeckCount(Number(value) as DeckCount);
+      return true;
+    }
+    case 'copy-invite': await copyInvite(); return true;
+    case 'start-online': {
+      unlockAudio();
+      await room.start();
+      return true;
+    }
+    case 'auto-on': await room.setAuto(true); return true;
+    case 'auto-off': await room.setAuto(false); return true;
+    case 'room-lobby': await room.backToLobby(); return true;
+    case 'leave-room': {
+      const playing = room.view.status === 'playing' && room.state.phase !== 'ROUND_RESULT';
+      if (playing && !window.confirm('离开后由 AI 替你打完这局。确定离开吗？')) return true;
+      await room.leave();
+      leaveOnline('已离开房间。');
+      return true;
+    }
+    default: return false;
+  }
+}
+
+/** The seconds the viewer has left before the AI plays for them; empty when it is not their decision. */
+function renderClock(left: number | null): string {
+  return `<span class="dock-clock ${left !== null && left <= 10 ? 'is-urgent' : ''}" ${left === null ? 'hidden' : ''} aria-label="剩余时间">${left ?? ''} 秒</span>`;
+}
+
+/** The clock ticks in place, so the hand under the finger is not redrawn every second. */
+window.setInterval(() => {
+  if (online === null) return;
+  const clock = root!.querySelector<HTMLElement>('.dock-clock');
+  if (clock === null) return;
+  const left = online.snapshot().secondsLeft;
+  clock.hidden = left === null;
+  const text = `${left ?? ''} 秒`;
+  if (clock.textContent !== text) clock.textContent = text;
+  clock.classList.toggle('is-urgent', left !== null && left <= 10);
+}, 250);
 
 // --- Input -------------------------------------------------------------------------------------------------
 
@@ -627,7 +999,7 @@ root.addEventListener('pointerdown', (event) => {
   if (event.pointerType !== 'touch') event.preventDefault();
   // A touch is captured by the card it started on; release it so moves over other cards hit-test normally.
   if (card.hasPointerCapture(event.pointerId)) card.releasePointerCapture(event.pointerId);
-  const base = [...session.selectedCardIds];
+  const base = [...table().selectedCardIds];
   handDrag = {
     pointer: event.pointerId,
     columns: card.closest('.is-columns') !== null,
@@ -651,7 +1023,7 @@ window.addEventListener('pointermove', (event) => {
     if (index < 0 || index === drag.to) return;
     drag.to = index;
     drag.moved = true;
-    session.setSelection(dragSelection(drag.base, drag.ids, drag.from, index));
+    table().setSelection(dragSelection(drag.base, drag.ids, drag.from, index));
     return;
   }
   // Sample the path since the last move, so a quick slide does not skip a column.
@@ -673,7 +1045,7 @@ window.addEventListener('pointermove', (event) => {
   const next = drag.selecting
     ? [...drag.base, ...[...drag.visited].filter((id) => !drag.base.includes(id))]
     : drag.base.filter((id) => !drag.visited.has(id));
-  session.setSelection(next);
+  table().setSelection(next);
 });
 
 function endHandDrag(event: PointerEvent): void {
@@ -699,35 +1071,37 @@ root.addEventListener('click', async (event) => {
     }
     const cardId = button.dataset.cardId;
     if (cardId !== undefined) {
-      session.toggleCard(cardId);
+      table().toggleCard(cardId);
       playSound('select');
     }
     return;
   }
-  if (action === 'help') { helpOpen = true; render(session.snapshot()); return; }
+  if (action === 'help') { helpOpen = true; render(current()); return; }
   if (action === 'close-help') {
-    if (target === button || target === button.parentElement) { helpOpen = false; render(session.snapshot()); }
+    if (target === button || target === button.parentElement) { helpOpen = false; render(current()); }
     return;
   }
-  if (action === 'counter') { counterOpen = !counterOpen; render(session.snapshot()); return; }
+  if (action === 'counter') { counterOpen = !counterOpen; render(current()); return; }
   if (action === 'sound') {
     setMuted(!isMuted());
     unlockAudio();
-    render(session.snapshot());
+    render(current());
     return;
   }
-  if (action === 'hint') { session.cycleHint(); return; }
-  if (action === 'clear') { session.clearSelection(); return; }
+  if (action === 'hint') { table().cycleHint(); return; }
+  if (action === 'clear') { table().clearSelection(); return; }
   if (action === 'play') {
-    if (!await session.playSelection()) setNotice('请选择合法牌型后再出牌。');
+    if (!await table().playSelection() && (online === null || table().lastErrorCode === null)) setNotice('请选择合法牌型后再出牌。');
     return;
   }
-  if (action === 'pass') { await session.pass(); return; }
+  if (action === 'pass') { await table().pass(); return; }
   if (action === 'confirm-goucha') {
-    if (!await session.submitGouCha()) setNotice('请选择要求的同点数牌。');
+    if (!await table().submitGouCha() && (online === null || table().lastErrorCode === null)) setNotice('请选择要求的同点数牌。');
     return;
   }
-  if (action === 'decline-goucha') { await session.declineGouCha(); return; }
+  if (action === 'decline-goucha') { await table().declineGouCha(); return; }
+  if (action !== undefined && await onlineAction(action, button)) return;
+  if (online !== null) return;
   if (action === 'replay') {
     replaceSession(session.replay());
     await session.start();
@@ -754,12 +1128,20 @@ root.addEventListener('change', (event) => {
 
 root.addEventListener('keydown', async (event) => {
   if (event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
-  if (event.target instanceof HTMLInputElement) return;
-  if (event.key === 'Escape' && helpOpen) { helpOpen = false; render(session.snapshot()); return; }
-  if (session.state.phase === 'SETUP' || helpOpen) return;
-  if (event.key.toLowerCase() === 'h') session.cycleHint();
-  if (event.key.toLowerCase() === 'p') await session.pass();
-  if (event.key === 'Enter') await session.playSelection();
+  if (event.target instanceof HTMLInputElement) {
+    // Enter in the room-code field joins; nothing else in a text field is a game key.
+    if (event.key === 'Enter' && event.target.id === 'room-code') {
+      event.preventDefault();
+      root.querySelector<HTMLElement>('[data-action="join-room"]')?.click();
+    }
+    return;
+  }
+  if (event.key === 'Escape' && helpOpen) { helpOpen = false; render(current()); return; }
+  if (table().state.phase === 'SETUP' || helpOpen) return;
+  if (event.key.toLowerCase() === 'h') table().cycleHint();
+  if (event.key.toLowerCase() === 'p') await table().pass();
+  if (event.key === 'Enter') await table().playSelection();
 });
 
-render(session.snapshot());
+render(current());
+void resumeOnline();

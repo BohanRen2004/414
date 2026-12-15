@@ -6,7 +6,7 @@ import { GameEvent } from '../../client/assets/scripts/core/state/game-event';
 import { dragSelection } from '../../client/assets/scripts/ui/hand-selection';
 import { errorMessage } from '../../client/assets/scripts/ui/labels';
 import { BrowserGameSession, BrowserSessionSnapshot } from '../../web/src/browser-session';
-import { OnlineSession, OnlineSnapshot, RoomTransport } from './online-session';
+import { OnlineSession, OnlineSnapshot, RoomTransport } from '../../web/src/online-session';
 import { Canvas2D, HitRegion, Viewport, drawFrame, drawLobbyFrame, hitTest } from './render';
 import { ActionId, SeatPosition, TableScreen, buildLobbyScreen, buildTableScreen } from './screen';
 import { SoundKind } from './sfx';

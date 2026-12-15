@@ -12,7 +12,7 @@ import { buildDeclineAction, buildGouChaAction } from '../../client/assets/scrip
 import { clearSelection, nextHint, toggleCard } from '../../client/assets/scripts/ui/hand-selection';
 import { rankedHintActions } from '../../client/assets/scripts/ui/hints';
 import { HumanUiState, buildTableViewModel } from '../../client/assets/scripts/ui/table-view-model';
-import { BrowserSessionSnapshot } from '../../web/src/browser-session';
+import { BrowserSessionSnapshot } from './browser-session';
 
 /** How the client reaches the `room` cloud function and hears that it should sync. */
 export interface RoomTransport {
@@ -51,9 +51,10 @@ export type OnlineListener = (snapshot: OnlineSnapshot) => void;
 type Ok = Extract<RoomResponse, { ok: true }>;
 
 /**
- * The mini game's side of an online room. Everything authoritative happens in the cloud function; this
- * keeps the room view, plays the seat's frames in order with a short pause each, and turns taps into
- * requests. It never has more than its own hand: other hands arrive as card counts (wire.ts).
+ * A player's side of an online room, shared by the mini game and the web version. Everything authoritative
+ * happens in the cloud function; this keeps the room view, plays the seat's frames in order with a short
+ * pause each, and turns taps into requests. It never has more than its own hand: other hands arrive as card
+ * counts (wire.ts).
  */
 export class OnlineSession {
   private room: RoomView;

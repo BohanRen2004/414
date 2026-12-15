@@ -13,6 +13,10 @@ import { WireState } from './wire';
 export const TURN_TIME_MS = 60_000;
 export const NICKNAME_MAX_LENGTH = 12;
 export const ROOM_CODE_LENGTH = 6;
+/** A web page's secret player token (128 random bits as lowercase hex), sent as `webToken` with each request. */
+export const WEB_TOKEN_PATTERN = /^[0-9a-f]{32}$/;
+/** Player ids of web callers start with this; mini game players are WeChat openids. */
+export const WEB_PLAYER_PREFIX = 'web:';
 
 /** A move the player makes at their own seat; the server fills in the seat. */
 export type SeatMove =

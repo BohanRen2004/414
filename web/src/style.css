@@ -244,6 +244,45 @@ html.rotated #app { transform-origin: top left; transform: translateX(var(--app-
 .result-order .place { color: #8a6a20; }
 .result-actions { display: flex; justify-content: center; gap: 12px; }
 
+/* Online: the start screen's way into a room, the room before a game, and the turn clock. */
+.online-entry { grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px 12px; padding-top: 14px; border-top: 2px dashed #e4d8b8; }
+.online-entry h2 { margin: 0; font-size: 15px; white-space: nowrap; }
+.field { display: flex; align-items: center; gap: 8px; min-width: 0; height: 38px; padding: 0 12px; border: 2px solid #d9cfb4; border-radius: 10px; background: #ffffff; font-size: 12px; color: #6c7f72; white-space: nowrap; }
+.field input, .join-row input, .invite-row input { min-width: 0; width: 100%; border: 0; outline: none; background: none; color: var(--panel-ink); font-size: 14px; }
+.online-actions { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.online-actions .btn, .invite-row .btn { min-width: 0; height: 38px; padding: 0 14px; font-size: 14px; white-space: nowrap; }
+.join-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.join-row input { width: 7.5em; height: 38px; padding: 0 10px; border: 2px solid #d9cfb4; border-radius: 10px; background: #ffffff; letter-spacing: 0.08em; }
+.online-tip { grid-column: 1 / -1; margin: 0; color: #6c7f72; font-size: 11px; }
+.lobby-panel { text-align: center; }
+.lobby-panel h2 { margin: 0 0 4px; font-size: clamp(18px, calc(var(--u) * 0.045), 24px); }
+.room-code { color: #b86a00; letter-spacing: 0.12em; }
+.invite-row { display: flex; gap: 8px; margin: 0 0 10px; }
+.invite-row input { height: 38px; padding: 0 10px; border: 2px solid #d9cfb4; border-radius: 10px; background: #ffffff; font-size: 12px; }
+.lobby-seats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin: 0 0 10px; padding: 0; list-style: none; text-align: left; }
+.lobby-seat { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 10px; border: 2px solid transparent; border-radius: 12px; background: #f0eadb; }
+.lobby-seat.team-0 { box-shadow: inset 4px 0 0 var(--team-0); }
+.lobby-seat.team-1 { box-shadow: inset 4px 0 0 var(--team-1); }
+.lobby-seat.is-me { border-color: var(--gold-deep); background: #fff3cf; }
+.lobby-seat.is-empty { background: #f7f3e8; color: #8a9a90; }
+.lobby-seat-no { flex: none; color: #8a6a20; font-size: 12px; font-weight: 900; }
+.lobby-seat-name { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+.lobby-seat-name b { overflow: hidden; font-size: 14px; white-space: nowrap; text-overflow: ellipsis; }
+.lobby-seat-name small { color: #8a9a90; font-size: 11px; }
+.lobby-seat .chip { flex: none; background: #1d6a43; color: #ffffff; }
+.lobby-options { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-bottom: 6px; }
+.lobby-options .chip { background: #e4dcc4; color: var(--panel-ink); }
+.lobby-options .chip.is-on { background: var(--gold); color: #5a2a00; }
+.lobby-gap { width: 12px; }
+.result-note { margin: 0 0 10px; color: #6c7f72; font-size: 12px; }
+.dock-clock { flex: none; padding: 2px 8px; border-radius: 999px; background: rgb(0 0 0 / 28%); color: var(--gold); font-size: 12px; font-weight: 900; font-variant-numeric: tabular-nums; }
+.dock-clock[hidden] { display: none; }
+.dock-clock.is-urgent { background: var(--red); color: #ffffff; }
+@media (max-width: 520px) {
+  .online-entry { grid-template-columns: minmax(0, 1fr); }
+  .lobby-seats { grid-template-columns: minmax(0, 1fr); }
+}
+
 .help-panel { width: min(640px, 100%); }
 .help-panel h2 { margin: 0 0 10px; font-size: 20px; }
 .close { position: absolute; top: 10px; right: 12px; width: 32px; height: 32px; border: 0; border-radius: 50%; background: #efe6d0; color: var(--panel-ink); font-size: 18px; font-weight: 900; }

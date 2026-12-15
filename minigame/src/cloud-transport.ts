@@ -1,5 +1,5 @@
 import { RoomRequest, RoomResponse } from '../../client/assets/scripts/online/protocol';
-import { RoomTransport } from './online-session';
+import { RoomTransport } from '../../web/src/online-session';
 
 /**
  * 云开发环境 ID。只有一个环境时留空即可（使用默认环境）；有多个环境时填上要用的那个，

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { RoomRequest, RoomResponse } from '../../client/assets/scripts/online/protocol';
 import { MiniGameApp, OnlineHost, Platform } from '../../minigame/src/app';
-import { RoomTransport } from '../../minigame/src/online-session';
+import { RoomTransport } from '../../web/src/online-session';
 import { Canvas2D, HitRegion, Rect } from '../../minigame/src/render';
 import { replayGame } from '../../server/room/engine';
 import { handleRoomRequest } from '../../server/room/handler';
